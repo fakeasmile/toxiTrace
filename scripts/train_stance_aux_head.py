@@ -60,6 +60,13 @@ STANCE_TO_ID = {s: i for i, s in enumerate(STANCES)}
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--stance_csv", type=Path, default=DEFAULT_STANCE)
+    p.add_argument(
+        "--stance_probs_csv",
+        type=Path,
+        default=None,
+        help="可选：finetune_stance_roberta.py 产出的 stance_probs_all.csv；"
+        "提供后不再用 g concepts 训练 stance 分类器",
+    )
     p.add_argument("--train_predictions", type=Path, default=TRAIN_PRED)
     p.add_argument("--val_predictions", type=Path, default=VAL_PRED)
     p.add_argument(
@@ -215,6 +222,28 @@ def predict_stance(model, scaler, X, device):
     return probs
 
 
+def stance_onehot(stance_ids):
+    ids = np.asarray(stance_ids, dtype=int)
+    out = np.zeros((len(ids), 4), dtype=np.float32)
+    out[np.arange(len(ids)), ids] = 1.0
+    return out
+
+
+def build_oracle_features(concepts, onehot, variant):
+    if variant == "oracle_static":
+        return concepts
+    feats = [concepts, onehot]
+    if variant == "oracle_stance":
+        return np.concatenate(feats, axis=1)
+    cs = (concepts[:, :, None] * onehot[:, None, :]).reshape(
+        concepts.shape[0], -1
+    )
+    feats.append(cs)
+    if variant == "oracle_stance_inter":
+        return np.concatenate(feats, axis=1)
+    raise ValueError(variant)
+
+
 def build_features(concepts, stance_probs, variant):
     if variant == "static":
         return concepts
@@ -319,6 +348,25 @@ def main():
     val = load_pred(args.val_predictions)
     stance = load_stance(args.stance_csv)
 
+    Ptr_fixed = None
+    Pva_fixed = None
+    if args.stance_probs_csv is not None:
+        probs = pd.read_csv(args.stance_probs_csv, encoding="utf-8-sig")
+        cols = [f"prob_{s}" for s in STANCES]
+        need = {"id", *cols}
+        if not need.issubset(probs.columns):
+            raise ValueError(f"stance_probs_csv 缺少列：{need - set(probs.columns)}")
+        tr_p = train.merge(probs[["id"] + cols], on="id", how="inner", validate="one_to_one")
+        va_p = val.merge(probs[["id"] + cols], on="id", how="inner", validate="one_to_one")
+        if len(tr_p) != len(train) or len(va_p) != len(val):
+            raise ValueError("stance_probs_csv 没有覆盖全部 train/val")
+        Ptr_fixed = tr_p[cols].to_numpy(np.float32)
+        Pva_fixed = va_p[cols].to_numpy(np.float32)
+        print(
+            f"[info] 使用预计算 stance probs：{args.stance_probs_csv}",
+            flush=True,
+        )
+
     tr_lab = train.merge(stance[["id", "stance_id", "stance"]], on="id", how="inner")
     va_lab = val.merge(stance[["id", "stance_id", "stance"]], on="id", how="inner")
     if len(tr_lab) == 0 or len(va_lab) == 0:
@@ -330,31 +378,55 @@ def main():
     Xva_stance = concept_matrix(va_lab)
     Xtr_all = concept_matrix(train)
     Xva_all = concept_matrix(val)
+    Xtr_lab = concept_matrix(tr_lab)
+    Xva_lab = concept_matrix(va_lab)
     ytr = tr_lab["stance_id"].to_numpy(int)
     yva = va_lab["stance_id"].to_numpy(int)
     ytr_tox = train["toxic_true"].to_numpy(int)
     yva_tox = val["toxic_true"].to_numpy(int)
+    ytr_tox_lab = tr_lab["toxic_true"].to_numpy(int)
+    yva_tox_lab = va_lab["toxic_true"].to_numpy(int)
+    Otr = stance_onehot(ytr)
+    Ova = stance_onehot(yva)
 
     stance_rows = []
     tox_rows = []
     for seed in seeds:
-        smodel, sscaler, s_epoch = train_stance(
-            Xtr_stance, ytr, Xva_stance, yva, seed, args, device
-        )
-        va_pred = predict_stance(smodel, sscaler, Xva_stance, device).argmax(1)
-        s_metrics = {
-            "seed": seed,
-            "accuracy": float(accuracy_score(yva, va_pred)),
-            "macro_f1": macro_f1(yva, va_pred),
-            "best_epoch": s_epoch,
-            "n_train": len(tr_lab),
-            "n_val": len(va_lab),
-        }
-        stance_rows.append(s_metrics)
+        if Ptr_fixed is not None:
+            Ptr, Pva = Ptr_fixed, Pva_fixed
+            s_epoch = -1
+            stance_rows.append(
+                {
+                    "seed": seed,
+                    "accuracy": float("nan"),
+                    "macro_f1": float("nan"),
+                    "best_epoch": -1,
+                    "n_train": len(tr_lab),
+                    "n_val": len(va_lab),
+                    "source": "precomputed",
+                }
+            )
+        else:
+            smodel, sscaler, s_epoch = train_stance(
+                Xtr_stance, ytr, Xva_stance, yva, seed, args, device
+            )
+            va_pred = predict_stance(
+                smodel, sscaler, Xva_stance, device
+            ).argmax(1)
+            s_metrics = {
+                "seed": seed,
+                "accuracy": float(accuracy_score(yva, va_pred)),
+                "macro_f1": macro_f1(yva, va_pred),
+                "best_epoch": s_epoch,
+                "n_train": len(tr_lab),
+                "n_val": len(va_lab),
+                "source": "g_concepts",
+            }
+            stance_rows.append(s_metrics)
 
-        # 对全部 train/val 预测 stance 概率
-        Ptr = predict_stance(smodel, sscaler, Xtr_all, device)
-        Pva = predict_stance(smodel, sscaler, Xva_all, device)
+            # 对全部 train/val 预测 stance 概率
+            Ptr = predict_stance(smodel, sscaler, Xtr_all, device)
+            Pva = predict_stance(smodel, sscaler, Xva_all, device)
 
         for variant in ("static", "stance", "stance_inter"):
             Xtr_f = build_features(Xtr_all, Ptr, variant)
@@ -373,6 +445,36 @@ def main():
                         "dim": Xtr_f.shape[1],
                         "best_epoch": best_epoch,
                         "stance_best_epoch": s_epoch,
+                        "eval_n": len(yva_tox),
+                        "oracle": 0,
+                    }
+                )
+                tox_rows.append(m)
+
+        # Oracle stance ceiling：只用有 stance 标签的子集，输入真实 stance one-hot
+        for variant in (
+            "oracle_static",
+            "oracle_stance",
+            "oracle_stance_inter",
+        ):
+            Xtr_f = build_oracle_features(Xtr_lab, Otr, variant)
+            Xva_f = build_oracle_features(Xva_lab, Ova, variant)
+            for kind in ("linear", "mlp"):
+                p, best_epoch = train_tox(
+                    Xtr_f, ytr_tox_lab, Xva_f, yva_tox_lab,
+                    kind, seed, args, device,
+                )
+                m = metrics(yva_tox_lab, p)
+                m.update(
+                    {
+                        "seed": seed,
+                        "variant": variant,
+                        "head": kind,
+                        "dim": Xtr_f.shape[1],
+                        "best_epoch": best_epoch,
+                        "stance_best_epoch": s_epoch,
+                        "eval_n": len(yva_tox_lab),
+                        "oracle": 1,
                     }
                 )
                 tox_rows.append(m)
@@ -410,19 +512,35 @@ def main():
         f"val={va_lab['stance'].value_counts().to_dict()}"
     )
     lines.append("")
-    lines.append("Stance 分类（g concepts -> 4 类）")
-    lines.append("-" * 76)
-    for _, r in stance_df.iterrows():
+    if args.stance_probs_csv is not None:
         lines.append(
-            f"seed={int(r['seed'])} Acc={r['accuracy']:.4f} "
-            f"MacroF1={r['macro_f1']:.4f} best_epoch={int(r['best_epoch'])}"
+            f"Stance 分类：使用预计算 probs（{args.stance_probs_csv.name}）；"
+            "质量见 stance_roberta/report.txt"
         )
+    else:
+        lines.append("Stance 分类（g concepts -> 4 类）")
+        for _, r in stance_df.iterrows():
+            lines.append(
+                f"seed={int(r['seed'])} Acc={r['accuracy']:.4f} "
+                f"MacroF1={r['macro_f1']:.4f} best_epoch={int(r['best_epoch'])}"
+            )
     lines.append("")
-    lines.append("毒性头（mean±std，val，threshold=0.5）")
+    lines.append("毒性头：predicted stance（mean±std，full val，threshold=0.5）")
     lines.append("-" * 76)
-    for _, r in agg.iterrows():
+    for _, r in agg[~agg["variant"].str.startswith("oracle")].iterrows():
         lines.append(
             f"{r['variant']:<12s} {r['head']:<6s} dim={int(r['dim']):4d} "
+            f"MacroF1={r['macro_f1_mean']:.4f}±{r['macro_f1_std']:.4f} "
+            f"AUC={r['auc_mean']:.4f} FP={r['fp_mean']:.1f} FN={r['fn_mean']:.1f}"
+        )
+    lines.append("")
+    lines.append(
+        f"Oracle stance ceiling（只用 stance 标签子集，val n={len(va_lab)}）"
+    )
+    lines.append("-" * 76)
+    for _, r in agg[agg["variant"].str.startswith("oracle")].iterrows():
+        lines.append(
+            f"{r['variant']:<20s} {r['head']:<6s} dim={int(r['dim']):4d} "
             f"MacroF1={r['macro_f1_mean']:.4f}±{r['macro_f1_std']:.4f} "
             f"AUC={r['auc_mean']:.4f} FP={r['fp_mean']:.1f} FN={r['fn_mean']:.1f}"
         )
@@ -431,7 +549,8 @@ def main():
     lines.append("-" * 76)
     lines.append("若 stance 分类本身很低，stance 概率就是噪声，毒性头不会涨。")
     lines.append("若 stance_inter 比 static 高，说明真实 stance 标签比 proxy 有价值。")
-    lines.append("若仍停在 0.80 附近，下一步必须训练 encoder，而不是继续加 f 侧特征。")
+    lines.append("若 oracle_stance 比 oracle_static 高很多，encoder 训练才值得做；")
+    lines.append("若 oracle_stance 也只高 ~0.008，stance 不是 4 分缺口，应停止这条线。")
     (out_dir / "report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines), flush=True)
     print(f"[done] {out_dir}", flush=True)
