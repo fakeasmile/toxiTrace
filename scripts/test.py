@@ -6,6 +6,10 @@ print("nihao1")
 
 print("nihao2")
 
+print("云端有个师妹")
+
+print("真的吗")
+
 out_dir = os.path.join("job_results", "demo")
 os.makedirs(out_dir, exist_ok=True)
 
