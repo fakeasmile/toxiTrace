@@ -2,6 +2,9 @@ import os
 from datetime import datetime
 
 print("nihao")
+print("nihao")
+
+print("nihao")
 
 out_dir = os.path.join("job_results", "demo")
 os.makedirs(out_dir, exist_ok=True)
