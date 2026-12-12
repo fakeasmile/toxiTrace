@@ -2,9 +2,6 @@ import os
 from datetime import datetime
 
 print("nihao")
-print("nihao1")
-
-print("nihao2")
 
 print("云端有个师妹")
 
