@@ -1,7 +1,7 @@
 import os
 from datetime import datetime
 
-print("nihao")
+print("我宣布")
 
 print("云端有个师妹")
 
