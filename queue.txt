@@ -1,3 +1,2 @@
 python scripts/test.py
 python scripts/test.py
-python scripts/test.py
